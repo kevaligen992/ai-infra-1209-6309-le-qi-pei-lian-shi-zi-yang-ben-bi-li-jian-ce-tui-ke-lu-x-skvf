@@ -8,7 +8,12 @@ from typing import Any
 
 @dataclass(frozen=True)
 class RollbackOverride:
-    """Forced control-variant override applied when a circuit breaker trips."""
+    """Forced control-variant override applied when a circuit breaker trips.
+
+    ``scope`` mirrors the voucher adjudication: ``EXPERIMENT`` overrides the whole arm, while
+    ``INSTRUMENTS`` overrides only the listed instruments. ``evidence_fingerprint`` binds the
+    override to the evidence that justified it so retraction can invalidate it.
+    """
 
     experiment_id: str
     layer_id: str
@@ -16,6 +21,9 @@ class RollbackOverride:
     voucher_id: str
     trigger_reason: str
     applied_at_utc: str
+    scope: str = "EXPERIMENT"
+    scope_instruments: tuple[str, ...] = ()
+    evidence_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rollback override into canonical dict."""
@@ -26,6 +34,9 @@ class RollbackOverride:
             "voucher_id": self.voucher_id,
             "trigger_reason": self.trigger_reason,
             "applied_at_utc": self.applied_at_utc,
+            "scope": self.scope,
+            "scope_instruments": list(self.scope_instruments),
+            "evidence_fingerprint": self.evidence_fingerprint,
         }
 
     @classmethod
@@ -38,7 +49,16 @@ class RollbackOverride:
             voucher_id=str(data["voucher_id"]),
             trigger_reason=str(data["trigger_reason"]),
             applied_at_utc=str(data["applied_at_utc"]),
+            scope=str(data.get("scope", "EXPERIMENT")),
+            scope_instruments=tuple(str(x) for x in data.get("scope_instruments", ())),
+            evidence_fingerprint=str(data.get("evidence_fingerprint", "")),
         )
+
+    def covers_instrument(self, instrument: str) -> bool:
+        """Return True when this override applies to the given instrument."""
+        if self.scope != "INSTRUMENTS":
+            return True
+        return instrument in self.scope_instruments
 
 
 @dataclass(frozen=True)

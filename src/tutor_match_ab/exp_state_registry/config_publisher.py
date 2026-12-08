@@ -105,6 +105,28 @@ def canonicalize_experiment_payload(raw_payload: dict[str, Any]) -> dict[str, An
     return payload
 
 
+def resolve_experiment_control_variant(payload: dict[str, Any], experiment_id: str) -> str | None:
+    """Return the config-authoritative control variant for an experiment, if declared.
+
+    The rollback credential must target the same variant the router would actually send traffic
+    to, so callers should derive the control from the active config rather than untrusted
+    telemetry. Returns None when the experiment has no rule in the payload.
+    """
+    for layer in payload.get("layers", []) if isinstance(payload.get("layers"), list) else []:
+        for rule in layer.get("rules", []) if isinstance(layer.get("rules"), list) else []:
+            if str(rule.get("experiment_id", "")).strip() != experiment_id:
+                continue
+            control = str(rule.get("control_variant", "")).strip()
+            arms = {str(arm.get("variant_id", "")).strip() for arm in rule.get("arms", [])}
+            if control and control in arms:
+                return control
+            # Fall back to the first arm explicitly flagged as control.
+            for arm in rule.get("arms", []):
+                if bool(arm.get("is_control", False)):
+                    return str(arm.get("variant_id", "")).strip()
+    return None
+
+
 def record_to_snapshot(record: ConfigVersionRecord) -> PublishedConfigSnapshot:
     """Convert low-level WAL record into a typed PublishedConfigSnapshot."""
     raw_rollbacks = record.payload.get("active_rollbacks", {})

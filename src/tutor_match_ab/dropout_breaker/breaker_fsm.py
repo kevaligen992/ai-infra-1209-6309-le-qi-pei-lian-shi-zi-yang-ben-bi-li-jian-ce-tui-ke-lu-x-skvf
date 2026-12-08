@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from tutor_match_ab.srm_guardrail_stat.contracts import GuardrailStatReport
 
 from .contracts import (
+    SCOPE_EXPERIMENT,
+    SCOPE_INSTRUMENTS,
     STATE_CLOSED,
     STATE_HALF_OPEN,
     STATE_OPEN,
@@ -68,7 +70,126 @@ def detect_guardrail_breaches(
         ):
             breaches.append("COMPLAINT_RATE_BREACH")
 
+        # Per-instrument attribution can reveal a single degraded 乐种 even when the pooled
+        # whole-experiment rate stays below threshold (healthy instruments mask it). Trip on that
+        # evidence rather than waiting for the aggregate experiment-level alarm.
+        implicated = detect_instrument_breaches(report, policy)
+        if implicated:
+            breaches.append("INSTRUMENT_DROPOUT_BREACH")
+            for inst in implicated:
+                breaches.append(f"INSTRUMENT_DROPOUT_BREACH:{inst}")
+
     return tuple(breaches), has_sufficient_samples
+
+
+def detect_instrument_breaches(
+    report: GuardrailStatReport,
+    policy: BreakerPolicy,
+) -> tuple[str, ...]:
+    """Return instruments whose dropout/degradation actually breached, adjudicated by the system.
+
+    Attribution only runs when the telemetry carried a per-instrument breakdown. An instrument is
+    implicated when its treatment dropout rate exceeds the absolute cap or its lift over that
+    instrument's own control baseline exceeds the lift cap, with enough treatment impressions.
+    Instruments that stayed healthy are excluded, so a healthy 乐种 is never cut.
+    """
+    summary_by_inst = {s.instrument: s for s in report.instrument_summaries}
+    if not summary_by_inst:
+        return ()
+
+    implicated: list[str] = []
+    for inst in sorted(summary_by_inst):
+        summary = summary_by_inst[inst]
+        if summary.treatment_impressions < policy.min_arm_impressions:
+            continue
+        breached = False
+        if (
+            summary.treatment_dropout_rate is not None
+            and summary.treatment_dropout_rate > policy.max_dropout_rate
+        ):
+            breached = True
+        if (
+            summary.dropout_lift_abs is not None
+            and summary.dropout_lift_abs > policy.max_dropout_lift_abs
+        ):
+            breached = True
+        if (
+            summary.treatment_complaint_rate is not None
+            and summary.treatment_complaint_rate > policy.max_complaint_rate
+        ):
+            breached = True
+        if breached:
+            implicated.append(inst)
+    return tuple(implicated)
+
+
+def compute_rollback_scope(
+    report: GuardrailStatReport,
+    policy: BreakerPolicy,
+    breaches: tuple[str, ...],
+) -> tuple[str, tuple[str, ...]]:
+    """Adjudicate the rollback scope from evidence, returning (scope, instruments).
+
+    - A critical SRM breach is a whole-experiment allocation failure, so it always cuts the
+      entire arm (scope=EXPERIMENT).
+    - Otherwise, when per-instrument evidence isolates one or more degraded 乐种 and at least one
+      instrument remains healthy, the rollback is scoped to just those 乐种, preserving scarce
+      tutor capacity for the healthy ones.
+    - Without a usable breakdown (or when nothing healthily remains) the whole arm is cut.
+    """
+    if "SRM_CRITICAL_BREACH" in breaches:
+        return SCOPE_EXPERIMENT, ()
+
+    summary_by_inst = {s.instrument: s for s in report.instrument_summaries}
+    if not summary_by_inst:
+        return SCOPE_EXPERIMENT, ()
+
+    implicated = detect_instrument_breaches(report, policy)
+    eligible = {
+        inst
+        for inst, summary in summary_by_inst.items()
+        if summary.treatment_impressions >= policy.min_arm_impressions
+    }
+    healthy = sorted(eligible - set(implicated))
+    if implicated and healthy:
+        return SCOPE_INSTRUMENTS, implicated
+    return SCOPE_EXPERIMENT, ()
+
+
+def compute_evidence_fingerprint(report: GuardrailStatReport) -> str:
+    """Deterministic digest of the evidence backing a breaker decision at this eval time."""
+    parts = [
+        report.experiment_id,
+        report.layer_id,
+        report.control_variant,
+        report.eval_time_utc,
+        report.status_code,
+        ",".join(report.reason_codes),
+    ]
+    for summary in report.arm_summaries:
+        parts.append(
+            "|".join(
+                [
+                    summary.variant_id,
+                    str(summary.impressions),
+                    str(summary.trial_dropouts),
+                    str(summary.parent_complaints),
+                ]
+            )
+        )
+    for inst in report.instrument_summaries:
+        parts.append(
+            "|".join(
+                [
+                    inst.instrument,
+                    str(inst.control_impressions),
+                    str(inst.treatment_impressions),
+                    str(inst.control_dropouts),
+                    str(inst.treatment_dropouts),
+                ]
+            )
+        )
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 def issue_rollback_voucher(
@@ -78,6 +199,9 @@ def issue_rollback_voucher(
     eval_dt: datetime,
     policy: BreakerPolicy,
     config_hash: str,
+    scope: str = SCOPE_EXPERIMENT,
+    scope_instruments: tuple[str, ...] = (),
+    evidence_fingerprint: str = "",
 ) -> RollbackVoucher:
     """Create a deterministic control-group rollback voucher with cooldown deadline."""
     issued_iso = _fmt_utc(eval_dt)
@@ -89,6 +213,8 @@ def issue_rollback_voucher(
             report.control_variant,
             issued_iso,
             ",".join(reasons),
+            scope,
+            ",".join(scope_instruments),
             config_hash[:16],
         ]
     )
@@ -104,6 +230,9 @@ def issue_rollback_voucher(
         config_hash=config_hash,
         max_observed_dropout_rate=report.max_treatment_dropout_rate,
         srm_p_value=report.srm.p_value,
+        scope=scope,
+        scope_instruments=scope_instruments,
+        evidence_fingerprint=evidence_fingerprint,
     )
 
 
@@ -116,6 +245,8 @@ def transition_breaker_state(
     """Advance the dropout circuit-breaker FSM deterministically given a guardrail stat report."""
     eval_dt = _parse_utc(report.eval_time_utc)
     breaches, sufficient = detect_guardrail_breaches(report, policy)
+    scope, scope_instruments = compute_rollback_scope(report, policy, breaches)
+    evidence_fingerprint = compute_evidence_fingerprint(report)
     prev_state = current.state
 
     if prev_state == STATE_CLOSED:
@@ -126,6 +257,9 @@ def transition_breaker_state(
                 eval_dt=eval_dt,
                 policy=policy,
                 config_hash=config_hash,
+                scope=scope,
+                scope_instruments=scope_instruments,
+                evidence_fingerprint=evidence_fingerprint,
             )
             next_state = BreakerStateRecord(
                 experiment_id=current.experiment_id,
@@ -152,6 +286,8 @@ def transition_breaker_state(
                 allowed_traffic_ratio=0.0,
                 half_open_successes=0,
                 config_hash=config_hash,
+                scope=voucher.scope,
+                scope_instruments=voucher.scope_instruments,
             )
 
         reasons = ("HEALTHY_CLOSED",) if sufficient else ("INSUFFICIENT_IMPRESSIONS_HOLD",)
@@ -219,6 +355,9 @@ def transition_breaker_state(
                 eval_dt=eval_dt,
                 policy=policy,
                 config_hash=config_hash,
+                scope=scope,
+                scope_instruments=scope_instruments,
+                evidence_fingerprint=evidence_fingerprint,
             )
             next_state = BreakerStateRecord(
                 experiment_id=current.experiment_id,
@@ -245,6 +384,8 @@ def transition_breaker_state(
                 allowed_traffic_ratio=0.0,
                 half_open_successes=0,
                 config_hash=config_hash,
+                scope=voucher.scope,
+                scope_instruments=voucher.scope_instruments,
             )
 
         next_state = BreakerStateRecord(
@@ -282,6 +423,9 @@ def transition_breaker_state(
             eval_dt=eval_dt,
             policy=policy,
             config_hash=config_hash,
+            scope=scope,
+            scope_instruments=scope_instruments,
+            evidence_fingerprint=evidence_fingerprint,
         )
         next_state = BreakerStateRecord(
             experiment_id=current.experiment_id,
@@ -308,6 +452,8 @@ def transition_breaker_state(
             allowed_traffic_ratio=0.0,
             half_open_successes=0,
             config_hash=config_hash,
+            scope=voucher.scope,
+            scope_instruments=voucher.scope_instruments,
         )
 
     if not sufficient:

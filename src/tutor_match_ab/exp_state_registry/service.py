@@ -12,6 +12,7 @@ from .config_publisher import (
     compute_experiment_config_hash,
     persist_canonical_version,
     record_to_snapshot,
+    resolve_experiment_control_variant,
 )
 from .contracts import (
     ConfigPublishOutcome,
@@ -144,10 +145,18 @@ class ExpStateRegistryService:
         voucher_id: str,
         trigger_reason: str,
         voucher_payload: dict[str, Any] | None = None,
+        scope: str = "EXPERIMENT",
+        scope_instruments: tuple[str, ...] = (),
+        evidence_fingerprint: str = "",
         updated_by: str = "dropout_breaker",
         config_key: str | None = None,
     ) -> ConfigPublishOutcome:
-        """Persist a circuit-breaker control rollback override under optimistic lock and invalidate caches."""
+        """Persist a circuit-breaker control rollback override under optimistic lock and invalidate caches.
+
+        The override records the system-adjudicated ``scope`` (whole experiment vs. a subset of
+        instruments) and the ``evidence_fingerprint`` backing it, so routing applies exactly the
+        traffic the credential authorizes and audit can tie the override back to its evidence.
+        """
         key = config_key or self.default_config_key
         current = self.get_active_snapshot(key)
         if current is None:
@@ -164,6 +173,31 @@ class ExpStateRegistryService:
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         next_payload = copy.deepcopy(current.payload)
         rollbacks = dict(next_payload.get("active_rollbacks", {}))
+
+        # The credential must point at the variant the router will actually dispatch to. Resolve
+        # the config-authoritative control variant and rewrite a mismatched telemetry-supplied
+        # value so the voucher, override and served traffic all agree.
+        authoritative_control = resolve_experiment_control_variant(next_payload, experiment_id)
+        reconciled = False
+        if authoritative_control is not None and authoritative_control != control_variant:
+            control_variant = authoritative_control
+            trigger_reason = trigger_reason + "|CONTROL_VARIANT_RECONCILED_TO_CONFIG"
+            reconciled = True
+        if authoritative_control is None:
+            # No rule declares this experiment; refuse to persist a rollback that cannot be routed
+            # to a real control arm (the override is what routing dispatches to).
+            return ConfigPublishOutcome(
+                accepted=False,
+                status_code="CONTROL_VARIANT_NOT_ROUTABLE",
+                snapshot=None,
+                invalidation=None,
+                error_message=f"Experiment '{experiment_id}' has no routable control arm in config",
+                current_version=current.version,
+                current_hash=current.config_hash,
+                degraded_storage=self.store.degraded_storage,
+                storage_fallback_reason=self.store.storage_fallback_reason,
+            )
+
         override = RollbackOverride(
             experiment_id=experiment_id,
             layer_id=layer_id,
@@ -171,6 +205,9 @@ class ExpStateRegistryService:
             voucher_id=voucher_id,
             trigger_reason=trigger_reason,
             applied_at_utc=now_iso,
+            scope=scope,
+            scope_instruments=tuple(sorted(scope_instruments)),
+            evidence_fingerprint=evidence_fingerprint,
         )
         rollbacks[experiment_id] = override.to_dict()
         next_payload["active_rollbacks"] = rollbacks
@@ -184,6 +221,15 @@ class ExpStateRegistryService:
         )
         if outcome.accepted and outcome.snapshot is not None:
             record_payload = dict(voucher_payload or override.to_dict())
+            if reconciled:
+                # Keep the persisted credential's control variant aligned with what routing serves.
+                record_payload["control_variant"] = control_variant
+                record_payload["trigger_reasons"] = list(
+                    dict.fromkeys(
+                        list(record_payload.get("trigger_reasons", ()) or ())
+                        + ["CONTROL_VARIANT_RECONCILED_TO_CONFIG"]
+                    )
+                )
             record_payload["config_version"] = outcome.snapshot.version
             record_payload["config_hash"] = outcome.snapshot.config_hash
             self.store.record_rollback_voucher(

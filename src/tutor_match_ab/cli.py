@@ -188,6 +188,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--control-variant", required=True)
     p_rb.add_argument("--expected-version", type=int, required=True)
     p_rb.add_argument("--reason", default="CLI_MANUAL_ROLLBACK")
+    p_rb.add_argument("--scope", default="EXPERIMENT")
+    p_rb.add_argument("--scope-instrument", action="append", default=[])
+
+    p_retract = sub.add_parser(
+        "retract-evidence",
+        help="Withdraw dropout evidence and release an evidence-less rollback.",
+    )
+    p_retract.add_argument("--experiment-id", required=True)
+    p_retract.add_argument("--voucher-id", default=None)
+    p_retract.add_argument("--reason", default="CLI_EVIDENCE_RETRACTED")
 
     p_audit = sub.add_parser("audit", help="Build and optionally export the hash-bound audit ledger.")
     p_audit.add_argument("--export-file", default="audit_ledger.json")
@@ -240,6 +250,16 @@ def main(argv: list[str] | None = None) -> int:
                     "layer_id": args.layer_id,
                     "control_variant": args.control_variant,
                     "trigger_reason": args.reason,
+                    "scope": args.scope,
+                    "scope_instruments": args.scope_instrument,
+                }
+            )
+        elif args.command == "retract-evidence":
+            result = runtime.handle_retract_evidence(
+                {
+                    "experiment_id": args.experiment_id,
+                    "voucher_id": args.voucher_id,
+                    "reason": args.reason,
                 }
             )
         elif args.command == "audit":

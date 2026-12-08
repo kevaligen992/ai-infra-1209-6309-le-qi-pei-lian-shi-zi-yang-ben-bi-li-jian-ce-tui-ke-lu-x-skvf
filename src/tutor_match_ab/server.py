@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from tutor_match_ab.ab_decision_ledger import AbDecisionLedgerService
 from tutor_match_ab.core import ExpWalStore
 from tutor_match_ab.dropout_breaker import BreakerPolicy, DropoutBreakerService
+from tutor_match_ab.dropout_breaker.breaker_fsm import compute_evidence_fingerprint
 from tutor_match_ab.exp_state_registry import ExpStateRegistryService
 from tutor_match_ab.lesson_req_router import LessonRequestRouterService, RequestValidationError
 from tutor_match_ab.ortho_layer_matrix import OrthoLayerMatrixService
@@ -29,6 +30,9 @@ def _default_project_root() -> Path:
 def _load_json_file(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+_ROLLBACK_COMMIT_RETRIES = 5
 
 
 class TutorMatchAbRuntime:
@@ -121,6 +125,7 @@ class TutorMatchAbRuntime:
         """Run SRM + Welford stats, advance dropout breaker FSM, and optionally persist rollback override."""
         snapshot = self.active_snapshot()
         stat_report = self.stat_service.evaluate_snapshot(payload)
+        stat_report_eval_fingerprint = compute_evidence_fingerprint(stat_report)
         breaker_result = self.breaker_service.evaluate_guardrail(
             stat_report,
             config_hash=snapshot.config_hash,
@@ -129,19 +134,48 @@ class TutorMatchAbRuntime:
 
         rollback_commit: dict[str, Any] | None = None
         if auto_commit_rollback and breaker_result.tripped and breaker_result.voucher is not None:
-            outcome = self.registry_service.commit_breaker_rollback(
-                expected_version=snapshot.version,
-                experiment_id=breaker_result.experiment_id,
-                layer_id=breaker_result.layer_id,
-                control_variant=breaker_result.control_variant,
-                voucher_id=breaker_result.voucher.voucher_id,
-                trigger_reason=",".join(breaker_result.reason_codes),
-                voucher_payload=breaker_result.voucher.to_dict(),
-                config_key=self.config_key,
-            )
+            voucher = breaker_result.voucher
+            # Retry on a concurrent config publish (optimistic lock): fresh breaker evidence must
+            # survive a concurrent version bump instead of silently losing its rollback.
+            for _attempt in range(_ROLLBACK_COMMIT_RETRIES):
+                outcome = self.registry_service.commit_breaker_rollback(
+                    expected_version=snapshot.version,
+                    experiment_id=breaker_result.experiment_id,
+                    layer_id=breaker_result.layer_id,
+                    control_variant=breaker_result.control_variant,
+                    voucher_id=voucher.voucher_id,
+                    trigger_reason=",".join(breaker_result.reason_codes),
+                    voucher_payload=voucher.to_dict(),
+                    scope=voucher.scope,
+                    scope_instruments=voucher.scope_instruments,
+                    evidence_fingerprint=voucher.evidence_fingerprint,
+                    config_key=self.config_key,
+                )
+                if outcome.accepted:
+                    break
+                if outcome.status_code != "STALE_VERSION_CONFLICT":
+                    break
+                latest = self.active_snapshot()
+                if latest.version <= snapshot.version:
+                    break
+                snapshot = latest
             rollback_commit = outcome.to_dict()
             if outcome.accepted and outcome.snapshot is not None:
                 snapshot = outcome.snapshot
+        elif auto_commit_rollback and breaker_result.current_state == "CLOSED":
+            # A retracted-evidence hold (or recovery) returns the arm to control; make sure any
+            # previously committed rollback override for this experiment no longer cuts traffic.
+            # Only clear the override justified by *this* evidence so a concurrent publish that
+            # re-tripped on fresh evidence keeps its rollback.
+            snapshot = self._clear_stale_rollback(
+                snapshot,
+                breaker_result.experiment_id,
+                only_fingerprint=(
+                    stat_report_eval_fingerprint
+                    if breaker_result.action == "EVIDENCE_RETRACTED_HOLD"
+                    else ""
+                ),
+            )
 
         self.ledger_service.record_guardrail_event(
             stat_report,
@@ -153,6 +187,158 @@ class TutorMatchAbRuntime:
             "stat_report": stat_report.to_dict(),
             "breaker": breaker_result.to_dict(),
             "rollback_commit": rollback_commit,
+            "config_version": snapshot.version,
+            "config_hash": snapshot.config_hash,
+        }
+
+    def _clear_stale_rollback(self, snapshot, experiment_id: str, *, only_fingerprint: str = ""):
+        """Drop an active rollback override for an experiment whose breaker is no longer OPEN.
+
+        When ``only_fingerprint`` is given, the override is only cleared if it was justified by that
+        evidence fingerprint; a different, still-evidenced rollback committed by a concurrent
+        writer is left intact.
+        """
+        override = snapshot.active_rollbacks.get(experiment_id)
+        if override is None:
+            return snapshot
+        if only_fingerprint and override.evidence_fingerprint != only_fingerprint:
+            return snapshot
+        target_fingerprint = override.evidence_fingerprint
+        target_voucher = override.voucher_id
+        outcome = self.registry_service.clear_breaker_rollback(
+            expected_version=snapshot.version,
+            experiment_id=experiment_id,
+            config_key=self.config_key,
+        )
+        for _attempt in range(_ROLLBACK_COMMIT_RETRIES):
+            if outcome.accepted or outcome.status_code != "STALE_VERSION_CONFLICT":
+                break
+            latest = self.active_snapshot()
+            if latest.version <= snapshot.version:
+                break
+            snapshot = latest
+            current_override = snapshot.active_rollbacks.get(experiment_id)
+            if current_override is None:
+                break
+            # Re-validate the target under the newest snapshot: a concurrent publish may have
+            # installed a *different*, still-evidenced rollback that must not be cleared.
+            if (
+                current_override.voucher_id != target_voucher
+                and current_override.evidence_fingerprint != target_fingerprint
+            ):
+                break
+            outcome = self.registry_service.clear_breaker_rollback(
+                expected_version=snapshot.version,
+                experiment_id=experiment_id,
+                config_key=self.config_key,
+            )
+        if outcome.accepted and outcome.snapshot is not None:
+            return outcome.snapshot
+        return snapshot
+
+    def handle_retract_evidence(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Withdraw the trial-dropout evidence backing an experiment's open breaker.
+
+        Retraction is concurrency-safe and optimistic-lock protected: it clears the committed
+        rollback override so the arm returns to normal allocation, but it refuses to undo a
+        *different* rollback that still carries fresh, un-retracted evidence. A protected
+        (mismatched) retraction is audited but does not poison the evidence registry, so later
+        genuine withdrawals still work.
+        """
+        snapshot = self.active_snapshot()
+        experiment_id = str(payload["experiment_id"]).strip()
+        voucher_id = payload.get("voucher_id")
+        evidence_fingerprint = payload.get("evidence_fingerprint")
+        reason = str(payload.get("reason", "EVIDENCE_RETRACTED")).strip()
+
+        override = snapshot.active_rollbacks.get(experiment_id)
+        breaker_state = self.breaker_service.get_state(experiment_id)
+        active_voucher = breaker_state.active_voucher
+
+        # Resolve the evidence actually backing the live rollback for this experiment.
+        live_voucher_id = override.voucher_id if override is not None else (
+            active_voucher.voucher_id if active_voucher is not None else None
+        )
+        live_fingerprint = override.evidence_fingerprint if override is not None else (
+            active_voucher.evidence_fingerprint if active_voucher is not None else ""
+        )
+
+        target_matches = (
+            (voucher_id is None or (live_voucher_id is not None and live_voucher_id == str(voucher_id)))
+            and (
+                evidence_fingerprint is None
+                or (live_fingerprint != "" and live_fingerprint == str(evidence_fingerprint))
+            )
+        )
+
+        outcome: dict[str, Any] | None = None
+        if live_voucher_id is None:
+            # Nothing active to retract; record the withdrawal intent for audit.
+            retraction: dict[str, Any] = {
+                "experiment_id": experiment_id,
+                "retraction_recorded": True,
+                "cleared_rollback": False,
+                "reason": reason,
+                "voucher_id": voucher_id,
+                "evidence_fingerprint": "" if evidence_fingerprint is None else str(evidence_fingerprint),
+                "outcome": "NO_ACTIVE_ROLLBACK",
+            }
+        elif not target_matches:
+            # A concurrent, differently-evidenced rollback for this experiment must not be revoked.
+            retraction = {
+                "experiment_id": experiment_id,
+                "retraction_recorded": False,
+                "cleared_rollback": False,
+                "reason": reason,
+                "voucher_id": voucher_id,
+                "evidence_fingerprint": str(live_fingerprint),
+                "outcome": "PROTECTED_ACTIVE_ROLLBACK",
+            }
+        else:
+            retraction = self.breaker_service.retract_evidence(
+                experiment_id,
+                voucher_id=live_voucher_id,
+                evidence_fingerprint=live_fingerprint,
+                reason=reason,
+            )
+            if override is not None:
+                clear_outcome = self.registry_service.clear_breaker_rollback(
+                    expected_version=snapshot.version,
+                    experiment_id=experiment_id,
+                    updated_by="evidence_retraction",
+                    config_key=self.config_key,
+                )
+                # A concurrent publish may bump the version first; retry the clear under the
+                # newest version so the withdrawal still takes effect.
+                for _attempt in range(_ROLLBACK_COMMIT_RETRIES):
+                    if clear_outcome.accepted or clear_outcome.status_code != "STALE_VERSION_CONFLICT":
+                        break
+                    latest = self.active_snapshot()
+                    if latest.version <= snapshot.version:
+                        break
+                    snapshot = latest
+                    clear_outcome = self.registry_service.clear_breaker_rollback(
+                        expected_version=snapshot.version,
+                        experiment_id=experiment_id,
+                        updated_by="evidence_retraction",
+                        config_key=self.config_key,
+                    )
+                outcome = clear_outcome.to_dict()
+                retraction["cleared_rollback"] = bool(clear_outcome.accepted)
+                retraction["outcome"] = clear_outcome.status_code
+                if clear_outcome.accepted and clear_outcome.snapshot is not None:
+                    snapshot = clear_outcome.snapshot
+
+        self.ledger_service.record_evidence_retraction(
+            experiment_id=experiment_id,
+            reason=reason,
+            retraction=retraction,
+            config_version=snapshot.version,
+            config_hash=snapshot.config_hash,
+        )
+        return {
+            "retraction": retraction,
+            "rollback_clear": outcome,
             "config_version": snapshot.version,
             "config_hash": snapshot.config_hash,
         }
@@ -181,6 +367,8 @@ class TutorMatchAbRuntime:
         control_variant = str(payload["control_variant"]).strip()
         voucher_id = str(payload.get("voucher_id", f"rbv_manual_{experiment_id}")).strip()
         trigger_reason = str(payload.get("trigger_reason", "MANUAL_ROLLBACK")).strip()
+        scope = str(payload.get("scope", "EXPERIMENT")).strip().upper() or "EXPERIMENT"
+        scope_instruments = tuple(str(x) for x in payload.get("scope_instruments", ()))
         outcome = self.registry_service.commit_breaker_rollback(
             expected_version=expected_version,
             experiment_id=experiment_id,
@@ -188,6 +376,9 @@ class TutorMatchAbRuntime:
             control_variant=control_variant,
             voucher_id=voucher_id,
             trigger_reason=trigger_reason,
+            scope=scope,
+            scope_instruments=scope_instruments,
+            evidence_fingerprint=str(payload.get("evidence_fingerprint", "")),
             updated_by=str(payload.get("updated_by", "operator")),
             config_key=self.config_key,
         )
@@ -232,6 +423,7 @@ EXPOSED_ROUTES: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/ab/guardrail", "summary": "SRM chi-square, Welford variance, and dropout breaker check"},
     {"method": "POST", "path": "/api/ab/publish", "summary": "Optimistic-lock config publish and cache invalidation"},
     {"method": "POST", "path": "/api/ab/rollback", "summary": "Persist control-group rollback voucher and refresh config_hash"},
+    {"method": "POST", "path": "/api/ab/retract-evidence", "summary": "Withdraw rollout evidence and release an evidence-less rollback"},
     {"method": "GET", "path": "/api/audit/ledger", "summary": "Retrieve hash-bound decision and rollback audit ledger"},
 ]
 
@@ -331,6 +523,9 @@ def create_http_server(
                     result = runtime.handle_rollback(body)
                     code = HTTPStatus.OK if result["accepted"] else HTTPStatus.CONFLICT
                     self._send_json(code, result)
+                    return
+                if path == "/api/ab/retract-evidence":
+                    self._send_json(HTTPStatus.OK, runtime.handle_retract_evidence(body))
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
             except (RequestValidationError, KeyError, ValueError, json.JSONDecodeError) as exc:

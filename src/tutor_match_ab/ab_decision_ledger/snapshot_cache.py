@@ -33,6 +33,10 @@ class HashBoundLedgerCache:
         self.invalidation_count += 1
         self.invalidation_events.append(dict(event_payload))
 
+    def flush(self) -> None:
+        """Drop cached snapshots without recording a config_hash transition (e.g. on retraction)."""
+        self._snapshots.clear()
+
     def get(self, config_hash: str, decision_seq: int, alert_seq: int) -> AuditLedgerSnapshot | None:
         """Retrieve a cached snapshot only if its config_hash and sequence match exactly."""
         if self._active_hash is not None and self._active_hash != config_hash:
@@ -55,6 +59,7 @@ class HashBoundLedgerCache:
             guardrail_alerts=found.guardrail_alerts,
             rollback_vouchers=found.rollback_vouchers,
             invalidation_history=found.invalidation_history,
+            evidence_retractions=found.evidence_retractions,
             served_from_cache=True,
         )
 
@@ -80,12 +85,14 @@ def assemble_audit_snapshot(
     alerts: list[GuardrailAlertRecord],
     vouchers: list[dict[str, Any]],
     invalidation_history: list[dict[str, Any]],
+    retractions: list[dict[str, Any]] | None = None,
 ) -> AuditLedgerSnapshot:
     """Build a deterministic hash-bound AuditLedgerSnapshot from current ledger entries."""
     decision_dicts = tuple(entry.to_dict() for entry in decisions)
     alert_dicts = tuple(alert.to_dict() for alert in alerts)
     voucher_dicts = tuple(dict(v) for v in vouchers)
     invalidation_dicts = tuple(dict(ev) for ev in invalidation_history)
+    retraction_dicts = tuple(dict(r) for r in (retractions or ()))
 
     digest_body = {
         "config_version": config_version,
@@ -93,6 +100,9 @@ def assemble_audit_snapshot(
         "decision_ids": [d["request_id"] for d in decision_dicts],
         "alert_keys": [f"{a['experiment_id']}@{a['eval_time_utc']}:{a['breaker_state']}" for a in alert_dicts],
         "voucher_ids": [str(v.get("voucher_id", "")) for v in voucher_dicts],
+        "retraction_keys": [
+            f"{r['experiment_id']}@{r['retraction'].get('evidence_fingerprint', '')}" for r in retraction_dicts
+        ],
     }
     snapshot_id = "snap_" + compute_canonical_hash(digest_body)[:12]
     return AuditLedgerSnapshot(
@@ -106,5 +116,6 @@ def assemble_audit_snapshot(
         guardrail_alerts=alert_dicts,
         rollback_vouchers=voucher_dicts,
         invalidation_history=invalidation_dicts,
+        evidence_retractions=retraction_dicts,
         served_from_cache=False,
     )

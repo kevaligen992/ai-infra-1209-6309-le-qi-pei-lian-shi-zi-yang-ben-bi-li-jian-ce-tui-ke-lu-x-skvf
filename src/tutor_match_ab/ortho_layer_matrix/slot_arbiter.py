@@ -214,7 +214,7 @@ def arbitrate_layer_for_request(
         )
 
     rollback = rollbacks.get(winner.experiment_id)
-    if rollback is not None:
+    if rollback is not None and rollback.covers_instrument(request.instrument):
         return (
             LayerRoutingDecision(
                 layer_id=layer.layer_id,

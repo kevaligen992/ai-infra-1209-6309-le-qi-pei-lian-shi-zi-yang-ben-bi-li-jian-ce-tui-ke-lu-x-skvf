@@ -9,18 +9,35 @@ from .contracts import (
     ArmGuardrailSummary,
     ArmTelemetryInput,
     GuardrailStatReport,
+    InstrumentDropoutSummary,
     SrmChiSquareResult,
     WelfordSummary,
 )
 
 
-def welford_online_reduce(values: Sequence[float]) -> WelfordSummary:
-    """Compute mean and variance in a single pass via Welford recurrence (stable at 1e5+ offsets)."""
+def welford_online_reduce(
+    values: Sequence[float],
+    *,
+    reference: float | None = None,
+) -> WelfordSummary:
+    """Compute mean and variance in a single pass via a shift-invariant Welford recurrence.
+
+    Observations are re-based onto ``x - reference`` before entering the recurrence. When the
+    reference is close to the observations (same order of magnitude), the subtraction is exact
+    by the Sterbenz lemma, so no catastrophic cancellation occurs even when the whole score
+    distribution is translated to extreme magnitudes (e.g. shifted by ``1e5``..``1e12``). If no
+    reference is supplied the first finite value is used. Passing one shared reference across
+    treatment/control arms additionally keeps their difference exact for cross-arm z-scores.
+
+    Memory stays O(1) regardless of series length: the input is never copied, sorted, or
+    materialized into an auxiliary list.
+    """
     count = 0
-    mean = 0.0
+    offset = reference
+    mean = 0.0  # Running mean of the shifted deviations (x - offset).
     m2 = 0.0
     first_val: float | None = None
-    all_equal = True
+    all_equal_offset: float | None = None
 
     for raw in values:
         x = float(raw)
@@ -28,13 +45,18 @@ def welford_online_reduce(values: Sequence[float]) -> WelfordSummary:
             raise ValueError(f"Non-finite observation in guardrail series: {raw}")
         if first_val is None:
             first_val = x
-        elif x != first_val:
-            all_equal = False
+            if offset is None:
+                offset = x
+            all_equal_offset = offset
+        elif x != all_equal_offset:
+            all_equal_offset = None
         count += 1
-        delta = x - mean
+        shifted = x - offset
+        delta = shifted - mean
         mean += delta / count
-        delta2 = x - mean
-        m2 += delta * delta2
+        m2 += delta * (shifted - mean)
+
+    base_offset = 0.0 if offset is None else float(offset)
 
     if count == 0:
         return WelfordSummary(
@@ -45,27 +67,33 @@ def welford_online_reduce(values: Sequence[float]) -> WelfordSummary:
             sample_std=0.0,
             is_constant=False,
             status_code="EMPTY_SERIES",
+            deviation_mean=0.0,
+            reference=base_offset,
         )
     if count == 1:
         return WelfordSummary(
             count=1,
-            mean=mean,
+            mean=first_val if first_val is not None else base_offset,
             sample_variance=0.0,
             population_variance=0.0,
             sample_std=0.0,
             is_constant=True,
             status_code="SINGLE_POINT_ZERO_VARIANCE",
+            deviation_mean=first_val - base_offset if first_val is not None else 0.0,
+            reference=base_offset,
         )
 
-    if all_equal:
+    if all_equal_offset is not None:
         return WelfordSummary(
             count=count,
-            mean=first_val if first_val is not None else mean,
+            mean=first_val if first_val is not None else base_offset,
             sample_variance=0.0,
             population_variance=0.0,
             sample_std=0.0,
             is_constant=True,
             status_code="CONSTANT_SERIES_ZERO_VARIANCE",
+            deviation_mean=0.0,
+            reference=base_offset,
         )
 
     sample_var = max(0.0, m2 / (count - 1))
@@ -73,14 +101,17 @@ def welford_online_reduce(values: Sequence[float]) -> WelfordSummary:
     sample_std = math.sqrt(sample_var)
     is_const = sample_var == 0.0
     status = "CONSTANT_SERIES_ZERO_VARIANCE" if is_const else "OK"
+    # Reconstruct the reported mean by re-applying the translation removed from each observation.
     return WelfordSummary(
         count=count,
-        mean=mean,
+        mean=base_offset + mean,
         sample_variance=sample_var,
         population_variance=pop_var,
         sample_std=sample_std,
         is_constant=is_const,
         status_code=status,
+        deviation_mean=mean,
+        reference=base_offset,
     )
 
 
@@ -91,7 +122,12 @@ def safe_welch_z_score(treat_stats: WelfordSummary, ctrl_stats: WelfordSummary) 
     se_sq = (treat_stats.sample_variance / treat_stats.count) + (
         ctrl_stats.sample_variance / ctrl_stats.count
     )
-    diff = treat_stats.mean - ctrl_stats.mean
+    # When both arms share a reference offset the difference of their shifted deviation means is
+    # exact; otherwise fall back to subtracting the reconstructed (translated) means.
+    if treat_stats.reference == ctrl_stats.reference:
+        diff = treat_stats.deviation_mean - ctrl_stats.deviation_mean
+    else:
+        diff = treat_stats.mean - ctrl_stats.mean
     if se_sq <= 0.0:
         if abs(diff) <= 1e-15:
             return 0.0, True
@@ -242,6 +278,22 @@ def compute_srm_chi_square(
     )
 
 
+def _select_shared_reference(
+    arms: Sequence[ArmTelemetryInput],
+    control_variant: str,
+) -> float:
+    """Pick one finite observation (preferring the control arm) as a common shift reference."""
+    control_arm = next((arm for arm in arms if arm.variant_id == control_variant), None)
+    candidates = [arm for arm in (control_arm, *arms) if arm is not None]
+    for arm in candidates:
+        for value in arm.metric_series:
+            observed = float(value)
+            if math.isfinite(observed):
+                return observed
+            break
+    return 0.0
+
+
 def build_guardrail_stat_report(
     *,
     experiment_id: str,
@@ -255,7 +307,12 @@ def build_guardrail_stat_report(
     """Combine SRM chi-square test, Welford series reduction, and safe rate calculations."""
     srm = compute_srm_chi_square(arms, alpha=srm_alpha, critical_alpha=srm_critical_alpha)
 
-    welford_by_arm = {arm.variant_id: welford_online_reduce(arm.metric_series) for arm in arms}
+    # Select one shared reference so both arms' deviations and their difference stay exact when
+    # the entire score distribution is translated to extreme magnitudes.
+    shared_ref = _select_shared_reference(arms, control_variant)
+    welford_by_arm = {
+        arm.variant_id: welford_online_reduce(arm.metric_series, reference=shared_ref) for arm in arms
+    }
     control_arm = next((a for a in arms if a.variant_id == control_variant), None)
     ctrl_dropout_rate: float | None = None
     if control_arm is not None and control_arm.impressions > 0:
@@ -357,6 +414,11 @@ def build_guardrail_stat_report(
     else:
         overall_status = "OK"
 
+    instrument_summaries = _compute_instrument_attribution(
+        arms=arms,
+        control_variant=control_variant,
+    )
+
     return GuardrailStatReport(
         experiment_id=experiment_id,
         layer_id=layer_id,
@@ -371,4 +433,62 @@ def build_guardrail_stat_report(
         max_dropout_lift_abs=None if max_lift_abs is None else round(max_lift_abs, 6),
         max_treatment_complaint_rate=None if max_treat_complaint is None else round(max_treat_complaint, 6),
         constant_series_arms=tuple(constant_arms),
+        instrument_summaries=instrument_summaries,
     )
+
+
+def _compute_instrument_attribution(
+    *,
+    arms: Sequence[ArmTelemetryInput],
+    control_variant: str,
+) -> tuple[InstrumentDropoutSummary, ...]:
+    """Aggregate per-instrument treatment-vs-control dropout telemetry for rollback scoping.
+
+    The control arm's breakdown is the reference baseline per 乐种. For each instrument, the
+    treatment-side impressions/dropouts are pooled across all non-control arms so a single
+    degraded instrument can be isolated while healthy instruments keep their traffic.
+    """
+    control_arm = next((a for a in arms if a.variant_id == control_variant), None)
+    if control_arm is None or not control_arm.instrument_breakdown:
+        return ()
+
+    treatment_impressions: dict[str, int] = {}
+    treatment_dropouts: dict[str, int] = {}
+    treatment_complaints: dict[str, int] = {}
+    for arm in arms:
+        if arm.variant_id == control_variant:
+            continue
+        for inst, stats in arm.instrument_breakdown.items():
+            treatment_impressions[inst] = treatment_impressions.get(inst, 0) + int(stats.get("impressions", 0))
+            treatment_dropouts[inst] = treatment_dropouts.get(inst, 0) + int(stats.get("trial_dropouts", 0))
+            treatment_complaints[inst] = treatment_complaints.get(inst, 0) + int(
+                stats.get("parent_complaints", 0)
+            )
+
+    summaries: list[InstrumentDropoutSummary] = []
+    for inst in sorted(set(control_arm.instrument_breakdown) | set(treatment_impressions)):
+        ctrl_stats = control_arm.instrument_breakdown.get(inst, {})
+        ctrl_imp = int(ctrl_stats.get("impressions", 0))
+        ctrl_drop = int(ctrl_stats.get("trial_dropouts", 0))
+        ctrl_comp = int(ctrl_stats.get("parent_complaints", 0))
+        treat_imp = treatment_impressions.get(inst, 0)
+        treat_drop = treatment_dropouts.get(inst, 0)
+        treat_comp = treatment_complaints.get(inst, 0)
+        ctrl_rate = (ctrl_drop / ctrl_imp) if ctrl_imp > 0 else None
+        treat_rate = (treat_drop / treat_imp) if treat_imp > 0 else None
+        lift = (treat_rate - ctrl_rate) if (treat_rate is not None and ctrl_rate is not None) else None
+        summaries.append(
+            InstrumentDropoutSummary(
+                instrument=inst,
+                control_impressions=ctrl_imp,
+                treatment_impressions=treat_imp,
+                control_dropouts=ctrl_drop,
+                treatment_dropouts=treat_drop,
+                control_dropout_rate=None if ctrl_rate is None else round(ctrl_rate, 6),
+                treatment_dropout_rate=None if treat_rate is None else round(treat_rate, 6),
+                dropout_lift_abs=None if lift is None else round(lift, 6),
+                control_complaint_rate=round(ctrl_comp / ctrl_imp, 6) if ctrl_imp > 0 else None,
+                treatment_complaint_rate=round(treat_comp / treat_imp, 6) if treat_imp > 0 else None,
+            )
+        )
+    return tuple(summaries)

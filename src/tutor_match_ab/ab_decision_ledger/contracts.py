@@ -80,6 +80,7 @@ class AuditLedgerSnapshot:
     guardrail_alerts: tuple[dict[str, Any], ...]
     rollback_vouchers: tuple[dict[str, Any], ...]
     invalidation_history: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    evidence_retractions: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     served_from_cache: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -94,6 +95,7 @@ class AuditLedgerSnapshot:
             "guardrail_alerts": list(self.guardrail_alerts),
             "rollback_vouchers": list(self.rollback_vouchers),
             "invalidation_history": list(self.invalidation_history),
+            "evidence_retractions": list(self.evidence_retractions),
             "served_from_cache": self.served_from_cache,
         }
 

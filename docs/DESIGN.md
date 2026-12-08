@@ -38,7 +38,8 @@ core.exp_wal_store (SQLite WAL 乐观锁 + 原子 JSON 落盘 + 只读回退)
 ### 3.2 SRM 卡方检验与 Welford 在线方差
 - `srm_guardrail_stat` 对全零曝光或单个零曝光实验组返回显式状态码（`EMPTY_EXPERIMENT_ALL_ZERO` / `EMPTY_ARM_ZERO_IMPRESSIONS`），避免 `0/0` 除零异常。
 - 卡方上尾 p 值由纯 Python 标准库实现：自由度 $k=1$ 采用 `math.erfc(math.sqrt(chi2 / 2.0))`，高自由度采用正则化上不完全伽马函数 $Q(k/2, \chi^2/2)$（小参数用级数展开，大参数用 Lentz 连分式收敛）。
-- 退课率/投诉指标方差采用 Welford 单趟在线递推，对带有 $10^5$ 量级偏移的观测序列不发生相消精度损失；对全常量序列直接识别零方差并输出 `CONSTANT_SERIES_ZERO_VARIANCE`。
+- 退课率/投诉指标方差采用 Welford 单趟在线递推，先以控制组首个观测为共享参考平移观测值再递推，对带有 $10^5$ 乃至更高量级偏移的观测序列不发生相消精度损失，且跨臂 z 分数使用偏差均值差以保持一致；对全常量序列直接识别零方差并输出 `CONSTANT_SERIES_ZERO_VARIANCE`。整个计算过程零 O(n) 复制/排序，十万条评分的计算峰值内存受控在 2MB 以内（不含原始输入）。
+- `dropout_breaker` 依据遥测中的 `instrument_breakdown` 分乐种归属，由系统裁定回切范围：严重 SRM 全臂回切，否则仅回切真正退课恶化的乐种（保留健康乐种的稀缺师资）；分乐种明细也支持在整体聚合未报警时提前捕捉单一乐种恶化。凭证的 `control_variant` 以活动配置规则声明为准，保证凭证与实际派师去向一致；凭证绑定 `evidence_fingerprint`，证据撤回后同一证据不得再作为回切依据。
 
 ### 3.3 增益评估、极端得分平移与 OOD 拒判
 - `uplift_cal_eval` 在计算多师资候选组的完课率增益分布时，对 logits 执行最大值平移 `m = max(logits)` 后再计算 LogSumExp 与温度缩放 Softmax，在 $\pm 500$ 极端打分下无上溢或下溢。
@@ -46,7 +47,7 @@ core.exp_wal_store (SQLite WAL 乐观锁 + 原子 JSON 落盘 + 只读回退)
 
 ## 4. 一致性、缓存失效与只读容错
 
-- `core/exp_wal_store.py` 启用 SQLite WAL 模式并在 `BEGIN IMMEDIATE` 事务内校验 `expected_version == current_version`，过期版本的发版或熔断回切会直接回滚并抛出 `StaleConfigVersionError`。
+- `core/exp_wal_store.py` 启用 SQLite WAL 模式并在 `BEGIN IMMEDIATE` 事务内校验 `expected_version == current_version`，过期版本的发版或熔断回切会直接回滚并抛出 `StaleConfigVersionError`。熔断回切的提交与证据撤回在遇到并发版本冲突时基于最新版本重放，保证仍有实证的回切不因并发切版而失效。
 - 每次发版或熔断回切均基于规范化排序 JSON 计算新 `config_hash`，由 `exp_state_registry` 广播至 `ortho_layer_matrix`、`dropout_breaker` 与 `ab_decision_ledger` 三个模块清空旧缓存，且所有缓存键显式绑定 `config_hash`。
 - 若目标数据库目录或导出目录不可写（例如只读挂载或路径被普通文件阻断），存储层自动回退至 `tempfile.gettempdir()` 下的隔离目录并标记降级原因，保证服务持续可用；所有 JSON 审计文件通过临时文件 `fsync` + `os.replace` 原子写入。
 

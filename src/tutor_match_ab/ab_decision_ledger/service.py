@@ -31,6 +31,7 @@ class AbDecisionLedgerService:
         self._decisions: dict[tuple[str, str], DecisionLedgerEntry] = {}
         self._alerts: dict[tuple[str, str, str], GuardrailAlertRecord] = {}
         self._vouchers_mem: dict[str, dict[str, Any]] = {}
+        self._retractions: list[dict[str, Any]] = []
         self._decision_seq = 0
         self._alert_seq = 0
 
@@ -107,6 +108,32 @@ class AbDecisionLedgerService:
             self._alert_seq += 1
         return record
 
+    def record_evidence_retraction(
+        self,
+        *,
+        experiment_id: str,
+        reason: str,
+        retraction: dict[str, Any],
+        config_version: int,
+        config_hash: str,
+    ) -> None:
+        """Append an evidence-retraction event so audit can trace why a rollback was withdrawn."""
+        self._retractions.append(
+            {
+                "experiment_id": experiment_id,
+                "reason": reason,
+                "retraction": dict(retraction),
+                "config_version": config_version,
+                "config_hash": config_hash,
+            }
+        )
+        # A retraction changes the audit content for the current hash; drop any cached snapshot.
+        self.cache.flush()
+
+    @property
+    def retraction_count(self) -> int:
+        return len(self._retractions)
+
     def build_snapshot(
         self,
         *,
@@ -144,6 +171,7 @@ class AbDecisionLedgerService:
             alerts=alerts,
             vouchers=[vouchers[k] for k in sorted(vouchers)],
             invalidation_history=self.cache.invalidation_events,
+            retractions=[r for r in self._retractions if r["config_hash"] == config_hash],
         )
         if use_cache:
             self.cache.put(config_hash, self._decision_seq, self._alert_seq, snapshot)

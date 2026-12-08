@@ -3,31 +3,78 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 
 @dataclass(frozen=True)
 class ArmTelemetryInput:
-    """Observed exposure, dropout, complaint, and metric series for one experiment arm."""
+    """Observed exposure, dropout, complaint, and metric series for one experiment arm.
+
+    ``instrument_breakdown`` carries the same observation aggregated per instrument (乐种), e.g.
+    ``{"piano": {"impressions": 320, "trial_dropouts": 70, ...}, ...}``. It lets the breaker scope a
+    rollback to the instruments whose dropout actually degraded instead of cutting the whole arm.
+    """
 
     variant_id: str
     expected_ratio: float
     impressions: int
     trial_dropouts: int
     parent_complaints: int
-    metric_series: tuple[float, ...] = ()
+    metric_series: Sequence[float] = ()
+    instrument_breakdown: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ArmTelemetryInput":
+        # Preserve the caller's sequence as-is instead of copying it into a tuple: a 100k-point
+        # score series is consumed lazily by the single-pass Welford reduction, so no auxiliary
+        # O(n) buffer is ever allocated (keeping compute peak memory bounded).
         series = data.get("latency_or_score_series", data.get("metric_series", ()))
+        raw_breakdown = data.get("instrument_breakdown", data.get("per_instrument", {}))
+        breakdown: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_breakdown, dict):
+            for raw_inst, raw_stats in raw_breakdown.items():
+                if not isinstance(raw_stats, dict):
+                    continue
+                breakdown[str(raw_inst).strip().lower()] = dict(raw_stats)
         return cls(
             variant_id=str(data["variant_id"]).strip(),
             expected_ratio=float(data["expected_ratio"]),
             impressions=int(data["impressions"]),
             trial_dropouts=int(data["trial_dropouts"]),
             parent_complaints=int(data["parent_complaints"]),
-            metric_series=tuple(float(x) for x in series),
+            metric_series=series if isinstance(series, Sequence) else tuple(series),
+            instrument_breakdown=breakdown,
         )
+
+
+@dataclass(frozen=True)
+class InstrumentDropoutSummary:
+    """Per-instrument dropout attribution used to scope a rollback to the degraded 乐种."""
+
+    instrument: str
+    control_impressions: int
+    treatment_impressions: int
+    control_dropouts: int
+    treatment_dropouts: int
+    control_dropout_rate: float | None
+    treatment_dropout_rate: float | None
+    dropout_lift_abs: float | None
+    control_complaint_rate: float | None = None
+    treatment_complaint_rate: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instrument": self.instrument,
+            "control_impressions": self.control_impressions,
+            "treatment_impressions": self.treatment_impressions,
+            "control_dropouts": self.control_dropouts,
+            "treatment_dropouts": self.treatment_dropouts,
+            "control_dropout_rate": self.control_dropout_rate,
+            "treatment_dropout_rate": self.treatment_dropout_rate,
+            "dropout_lift_abs": self.dropout_lift_abs,
+            "control_complaint_rate": self.control_complaint_rate,
+            "treatment_complaint_rate": self.treatment_complaint_rate,
+        }
 
 
 @dataclass(frozen=True)
@@ -41,6 +88,11 @@ class WelfordSummary:
     sample_std: float
     is_constant: bool
     status_code: str
+    # Mean of the observations after subtracting the shared `reference` offset. Kept alongside
+    # `mean` so cross-arm z-scores stay exact even when the whole score distribution is
+    # translated to extreme magnitudes (where `treat.mean - ctrl.mean` loses precision).
+    deviation_mean: float = 0.0
+    reference: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +189,9 @@ class GuardrailStatReport:
     max_dropout_lift_abs: float | None
     max_treatment_complaint_rate: float | None
     constant_series_arms: tuple[str, ...] = field(default_factory=tuple)
+    # Per-instrument attribution. Empty when telemetry carried no instrument breakdown; the breaker
+    # then falls back to a whole-experiment (whole-arm) rollback scope.
+    instrument_summaries: tuple[InstrumentDropoutSummary, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,4 +208,5 @@ class GuardrailStatReport:
             "max_dropout_lift_abs": self.max_dropout_lift_abs,
             "max_treatment_complaint_rate": self.max_treatment_complaint_rate,
             "constant_series_arms": list(self.constant_series_arms),
+            "instrument_summaries": [s.to_dict() for s in self.instrument_summaries],
         }

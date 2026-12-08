@@ -9,6 +9,10 @@ STATE_CLOSED = "CLOSED"
 STATE_OPEN = "OPEN"
 STATE_HALF_OPEN = "HALF_OPEN"
 
+# Rollback scope: which traffic a voucher/override cuts back to the original control arm.
+SCOPE_EXPERIMENT = "EXPERIMENT"  # whole arm across every instrument (legacy/no-breakdown telemetry)
+SCOPE_INSTRUMENTS = "INSTRUMENTS"  # only the listed instruments that actually degraded
+
 
 @dataclass(frozen=True)
 class BreakerPolicy:
@@ -37,7 +41,13 @@ class BreakerPolicy:
 
 @dataclass(frozen=True)
 class RollbackVoucher:
-    """Signed deterministic credential authorizing immediate rollback to the original control arm."""
+    """Signed deterministic credential authorizing rollback to the original control arm.
+
+    ``scope`` is adjudicated by the system from observed per-instrument evidence, not chosen by the
+    caller: ``EXPERIMENT`` cuts the whole arm, ``INSTRUMENTS`` cuts only ``scope_instruments``. The
+    credential records exactly which traffic it authorizes so the applied override and the routed
+    destination can be audited against it.
+    """
 
     voucher_id: str
     experiment_id: str
@@ -49,6 +59,11 @@ class RollbackVoucher:
     config_hash: str
     max_observed_dropout_rate: float | None
     srm_p_value: float
+    scope: str = SCOPE_EXPERIMENT
+    scope_instruments: tuple[str, ...] = ()
+    # Fingerprint of the evidence that justified this rollback. When that evidence is later
+    # retracted/revoked this scope must no longer be applied.
+    evidence_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,7 +77,16 @@ class RollbackVoucher:
             "config_hash": self.config_hash,
             "max_observed_dropout_rate": self.max_observed_dropout_rate,
             "srm_p_value": self.srm_p_value,
+            "scope": self.scope,
+            "scope_instruments": list(self.scope_instruments),
+            "evidence_fingerprint": self.evidence_fingerprint,
         }
+
+    def covers_instrument(self, instrument: str) -> bool:
+        """Return True when this credential authorizes rolling back the given instrument."""
+        if self.scope == SCOPE_EXPERIMENT:
+            return True
+        return instrument in self.scope_instruments
 
 
 @dataclass(frozen=True)
@@ -111,6 +135,8 @@ class BreakerEvaluationResult:
     half_open_successes: int = 0
     config_hash: str = ""
     served_from_cache: bool = False
+    scope: str = SCOPE_EXPERIMENT
+    scope_instruments: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,4 +154,6 @@ class BreakerEvaluationResult:
             "half_open_successes": self.half_open_successes,
             "config_hash": self.config_hash,
             "served_from_cache": self.served_from_cache,
+            "scope": self.scope,
+            "scope_instruments": list(self.scope_instruments),
         }
