@@ -1,0 +1,20 @@
+services:
+  tutor-match-ab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tutor-match-ab-6309
+    ports:
+      - "18909:8000"
+    environment:
+      TUTOR_AB_HOST: "0.0.0.0"
+      TUTOR_AB_PORT: "8000"
+      TUTOR_AB_DB_PATH: "/app/data/tutor_match_ab.sqlite3"
+      TUTOR_AB_EXPORT_DIR: "/app/data/exports"
+      TUTOR_AB_CONFIG_DIR: "/app/configs"
+    volumes:
+      - tutor_ab_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  tutor_ab_data:

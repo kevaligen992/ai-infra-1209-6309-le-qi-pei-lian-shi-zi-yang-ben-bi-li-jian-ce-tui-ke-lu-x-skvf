@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = ""
+
+[project]
+name = "tutor-match-ab"
+version = "0.1.0"
+description = "Orthogonal A/B experiment traffic arbitration, SRM guardrails, and trial-lesson dropout circuit breaking for music-tutoring recommendations."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+tutor-match-ab = "tutor_match_ab.cli:main"

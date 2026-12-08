@@ -1,0 +1,98 @@
+{
+  "healthy_snapshot": {
+    "experiment_id": "exp_piano_rank_v2",
+    "layer_id": "layer_tutor_rank",
+    "control_variant": "control_legacy_cf",
+    "eval_time_utc": "2026-12-06T10:00:00Z",
+    "arms": [
+      {
+        "variant_id": "control_legacy_cf",
+        "expected_ratio": 0.5,
+        "impressions": 1020,
+        "trial_dropouts": 112,
+        "parent_complaints": 15,
+        "latency_or_score_series": [100000.11, 100000.12, 100000.10, 100000.13, 100000.11]
+      },
+      {
+        "variant_id": "treat_conservatory_graph",
+        "expected_ratio": 0.5,
+        "impressions": 980,
+        "trial_dropouts": 104,
+        "parent_complaints": 12,
+        "latency_or_score_series": [100000.09, 100000.11, 100000.10, 100000.12, 100000.10]
+      }
+    ]
+  },
+  "dropout_spike_and_srm": {
+    "experiment_id": "exp_piano_rank_v2",
+    "layer_id": "layer_tutor_rank",
+    "control_variant": "control_legacy_cf",
+    "eval_time_utc": "2026-12-06T10:30:00Z",
+    "arms": [
+      {
+        "variant_id": "control_legacy_cf",
+        "expected_ratio": 0.5,
+        "impressions": 1280,
+        "trial_dropouts": 141,
+        "parent_complaints": 19,
+        "latency_or_score_series": [100000.11, 100000.11, 100000.11, 100000.11]
+      },
+      {
+        "variant_id": "treat_conservatory_graph",
+        "expected_ratio": 0.5,
+        "impressions": 720,
+        "trial_dropouts": 234,
+        "parent_complaints": 74,
+        "latency_or_score_series": [100000.31, 100000.34, 100000.33, 100000.35]
+      }
+    ]
+  },
+  "empty_arm_bucket": {
+    "experiment_id": "exp_rhythm_match_v3",
+    "layer_id": "layer_tutor_rank",
+    "control_variant": "control_tempo_base",
+    "eval_time_utc": "2026-12-06T11:00:00Z",
+    "arms": [
+      {
+        "variant_id": "control_tempo_base",
+        "expected_ratio": 0.4,
+        "impressions": 420,
+        "trial_dropouts": 46,
+        "parent_complaints": 6,
+        "latency_or_score_series": [0.11, 0.11, 0.11]
+      },
+      {
+        "variant_id": "treat_tempo_coach",
+        "expected_ratio": 0.6,
+        "impressions": 0,
+        "trial_dropouts": 0,
+        "parent_complaints": 0,
+        "latency_or_score_series": []
+      }
+    ]
+  },
+  "all_zero_bucket": {
+    "experiment_id": "exp_weekend_reminder_v1",
+    "layer_id": "layer_trial_schedule",
+    "control_variant": "control_sms_2h",
+    "eval_time_utc": "2026-12-06T11:15:00Z",
+    "arms": [
+      {
+        "variant_id": "control_sms_2h",
+        "expected_ratio": 0.5,
+        "impressions": 0,
+        "trial_dropouts": 0,
+        "parent_complaints": 0,
+        "latency_or_score_series": []
+      },
+      {
+        "variant_id": "treat_sheet_preview_push",
+        "expected_ratio": 0.5,
+        "impressions": 0,
+        "trial_dropouts": 0,
+        "parent_complaints": 0,
+        "latency_or_score_series": []
+      }
+    ]
+  }
+}

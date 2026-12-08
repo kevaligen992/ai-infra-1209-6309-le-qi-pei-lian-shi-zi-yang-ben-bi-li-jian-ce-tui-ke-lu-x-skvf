@@ -1,0 +1,93 @@
+{
+  "config_key": "tutor_match_ab_default",
+  "schema_version": "1.0",
+  "bucket_space": 10000,
+  "layers": [
+    {
+      "layer_id": "layer_tutor_rank",
+      "layer_salt": "salt_rank_2026_q4",
+      "description": "师资召回与重排正交层（钢琴/小提琴/古筝/架子鼓）",
+      "rules": [
+        {
+          "rule_id": "rule_piano_conservatory_v2",
+          "experiment_id": "exp_piano_rank_v2",
+          "layer_id": "layer_tutor_rank",
+          "priority": 100,
+          "instruments": ["piano", "violin"],
+          "min_grade": 4,
+          "max_grade": 8,
+          "slot_start": 0,
+          "slot_end": 5000,
+          "start_utc": "2026-11-01T00:00:00Z",
+          "end_utc": "2027-02-01T00:00:00Z",
+          "control_variant": "control_legacy_cf",
+          "arms": [
+            {"variant_id": "control_legacy_cf", "weight": 0.5, "is_control": true},
+            {"variant_id": "treat_conservatory_graph", "weight": 0.5, "is_control": false}
+          ]
+        },
+        {
+          "rule_id": "rule_all_instruments_baseline",
+          "experiment_id": "exp_general_rank_v1",
+          "layer_id": "layer_tutor_rank",
+          "priority": 40,
+          "instruments": ["piano", "violin", "guzheng", "drums"],
+          "min_grade": 1,
+          "max_grade": 8,
+          "slot_start": 0,
+          "slot_end": 10000,
+          "start_utc": "2026-10-01T00:00:00Z",
+          "end_utc": "2027-03-01T00:00:00Z",
+          "control_variant": "control_legacy_cf",
+          "arms": [
+            {"variant_id": "control_legacy_cf", "weight": 0.5, "is_control": true},
+            {"variant_id": "treat_grade_affinity", "weight": 0.5, "is_control": false}
+          ]
+        },
+        {
+          "rule_id": "rule_guzheng_drums_tempo",
+          "experiment_id": "exp_rhythm_match_v3",
+          "layer_id": "layer_tutor_rank",
+          "priority": 80,
+          "instruments": ["guzheng", "drums"],
+          "min_grade": 1,
+          "max_grade": 8,
+          "slot_start": 5000,
+          "slot_end": 10000,
+          "start_utc": "2026-11-15T00:00:00Z",
+          "end_utc": "2027-01-15T00:00:00Z",
+          "control_variant": "control_tempo_base",
+          "arms": [
+            {"variant_id": "control_tempo_base", "weight": 0.4, "is_control": true},
+            {"variant_id": "treat_tempo_coach", "weight": 0.6, "is_control": false}
+          ]
+        }
+      ]
+    },
+    {
+      "layer_id": "layer_trial_schedule",
+      "layer_salt": "salt_schedule_2026_q4",
+      "description": "试听课时段偏好与爽约提醒正交层",
+      "rules": [
+        {
+          "rule_id": "rule_weekend_prime_slot",
+          "experiment_id": "exp_weekend_reminder_v1",
+          "layer_id": "layer_trial_schedule",
+          "priority": 90,
+          "instruments": ["piano", "violin", "guzheng", "drums"],
+          "min_grade": 1,
+          "max_grade": 8,
+          "slot_start": 0,
+          "slot_end": 8000,
+          "start_utc": "2026-11-01T00:00:00Z",
+          "end_utc": "2027-01-31T00:00:00Z",
+          "control_variant": "control_sms_2h",
+          "arms": [
+            {"variant_id": "control_sms_2h", "weight": 0.5, "is_control": true},
+            {"variant_id": "treat_sheet_preview_push", "weight": 0.5, "is_control": false}
+          ]
+        }
+      ]
+    }
+  ]
+}

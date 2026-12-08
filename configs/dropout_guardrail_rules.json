@@ -1,0 +1,16 @@
+{
+  "srm_alpha": 0.001,
+  "srm_critical_alpha": 0.0001,
+  "max_dropout_rate": 0.22,
+  "max_dropout_lift_abs": 0.05,
+  "max_complaint_rate": 0.08,
+  "min_arm_impressions": 30,
+  "cooldown_seconds": 1800,
+  "half_open_probe_ratio": 0.1,
+  "half_open_success_required": 3,
+  "calibration_temperature": 1.25,
+  "min_calibration_samples": 30,
+  "supported_instruments": ["piano", "violin", "guzheng", "drums"],
+  "min_exam_grade": 1,
+  "max_exam_grade": 8
+}
